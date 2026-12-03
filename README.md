@@ -1,266 +1,91 @@
 # LLM Gateway
 
-[![CI](https://github.com/FishRaposo/llm-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FishRaposo/llm-gateway/actions/workflows/ci.yml) [![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript)]() [![Express](https://img.shields.io/badge/Express-000?logo=express)]() [![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis)]()
+[![CI](https://github.com/FishRaposo/llm-gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/FishRaposo/llm-gateway/actions/workflows/ci.yml)
+[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript)]()
+[![Tests](https://img.shields.io/badge/tests-246%20passing-success)]()
 
-**LLM proxy with routing, guardrails, cost control, and fallback.**
+**One endpoint in front of every model: budgets that actually hold, failover that never lies about the stream, and an audit trail you can defend.**
 
-Route requests across multiple providers (OpenAI, Anthropic, Gemini, Ollama) with automatic failover, response caching, and per-API-key cost control.
+A direct `client.chat.completions.create()` in your app means no spend ceiling, no fallback when a provider degrades, no record of what was sent, and no way to answer "what did this feature cost last month?". LLM Gateway is an OpenAI-compatible proxy that puts auth, policy, budgets, caching, rate limits, routing and audit in one place — provider choice becomes configuration, and cost becomes a number you set.
 
-**At a glance.** What it proves: a gateway where a bad default key, a dropped tool message or an optimistic budget cannot pass silently — each one is a refusal with a test behind it. How to see it: one Node-only command below, with no keys, no Redis and no Docker. Limits: a personal open-source build with no hosted deployment; the audit is engineering, not a security certification.
+[**Read the audit**](https://fishraposo.github.io/llm-gateway-audit/) — twelve probes, three exploitable gaps, the fixes and the tests that pin them · [Case study](docs/portfolio-case-study.md)
 
-[Quick Demo](#quick-demo) • [Audit (rendered)](https://fishraposo.github.io/llm-gateway-audit/) • [Case study](docs/portfolio-case-study.md) • [Architecture](#4-architecture) • [Configuration](#5-local-quickstart)
-
----
-
-## Quick Demo
-
-Minimum requirements: Node.js only — no API keys, `.env`, Redis or Docker.
+## Run it with no keys, no Redis, no Docker
 
 ```bash
 npm ci
-npm run build && bash scripts/demo.sh
+npm run build && bash scripts/demo.sh     # builds, starts on :3000, sends one request
 ```
 
-No API keys, `.env` or Redis needed: builds the gateway, starts it on http://localhost:3000 with the
-built-in mock provider, sends one OpenAI-compatible request and prints the 200 response. Without
-provider keys `npm run dev` also serves mock completions (never automatically under
-`NODE_ENV=production`; `/health` reports `"mock"`); set `MOCK_PROVIDER=false` to turn that off.
+Node only. Without provider keys the built-in mock provider answers, and `/health` reports `"mock"` so nothing pretends to be real.
 
-### Portfolio demo (dashboard UI)
-
-The thesis: **the proxy is the control point** — routing, budgets, guardrails, and audit all
-converge in one place. The optional Next.js dashboard (`dashboard/`) demonstrates that with
-deterministic fixtures and an interactive **Simulate request** panel (provider fallback, budget
-exceeded, guardrail blocked). Each button appends an audit row and updates budgets/health
-consistently — no backend required.
+Dashboard demo on deterministic fixtures, no backend:
 
 ```bash
-(cd dashboard && npm run demo:ui)   # http://localhost:3001 — forced demo mode
+(cd dashboard && npm run demo:ui)         # :3001 — simulate fallback, outage, budget hit, guardrail block
 ```
 
-Open http://localhost:3001.
+## What it enforces
 
-**Click path:**
+- **Budgets that survive concurrency** — atomic reserve → settle → release per API key, with idempotent replay, so two parallel requests cannot both spend the last of a budget.
+- **Fallback that tells the truth** — the chain moves to the next provider only *before* the first token; once content has streamed, the client gets an explicit partial-stream error instead of a disguised second answer.
+- **Policy before spend** — content rules and model allow-lists run before the provider call, so a blocked request costs nothing.
+- **Cache, rate limit, circuit breaker** — per key, shared through Redis when present, in-memory when not.
+- **Audit and metrics** — every request and response in SQLite, Prometheus at `/metrics`, usage by key and by model.
+- **Two storage modes** — portable (degrades to memory, labelled) or `STRICT_STORAGE=true`, where missing Redis/SQLite fails readiness instead of silently degrading.
 
-1. **Simulate request** → **Provider fallback** — audit log row shows primary failure and secondary provider success.
-2. **Simulate request** → **Provider outage** — provider health flips to down, an error row lands; **Recover** restores health without rewriting the audit ledger.
-3. **Simulate request** → **Budget exceeded** — request stopped; budget meter updates.
-4. **Simulate request** → **Guardrail blocked** — policy violation recorded before the model call.
-5. Scan **Provider health** and **Budgets** — every panel updates from one reducer state, so they stay consistent with the new log rows. **Reset** restores the fixture baseline.
+## The audit
 
-Against a live gateway:
+I audited my own gateway and published the result: **twelve probes**, each paired with its pre-fix behaviour and the behaviour expected after the fix.
 
-```bash
-cd dashboard
-npm install
-NEXT_PUBLIC_GATEWAY_URL=http://localhost:3000 npm run dev
+- **Three exploitable gaps found and closed**, each with a regression test: a default admin credential nothing stopped outside test mode; request fields never validated while tool messages were dropped in silence; budget reservations that priced the prompt but not the output.
+- **Five documented and left open**, including the one that matters most — a client declaring a cost above the catalogued ceiling still reserves only the ceiling. A clamp, not a fix.
+
+Source of record: [`docs/audit/REPORT.md`](docs/audit/REPORT.md) with [`eval-set.json`](docs/audit/eval-set.json).
+
+## Proof
+
+| Suite | Count |
+|---|---|
+| Backend (vitest) | **246 tests**, 29 files |
+| Dashboard (vitest) | **41 tests**, 4 files |
+| Browser (Playwright) | **10 tests**, desktop + mobile, axe accessibility |
+| Audit probes | 12, pre/post behaviour recorded |
+| Golden tests | pricing and cost values pinned so a refactor cannot move them |
+
+Coverage includes atomic budget reservation under contention, idempotent settle/release replay, SQLite persistence across restart, Redis outage and reconnect with a fake client, stream termination semantics, and account-identity isolation across budget, audit, cache and rate-limit keys.
+
+## Architecture
+
+```text
+client -> auth -> policy -> budget -> cache -> rate limit -> router -> provider adapter
+                                                                 |-> fallback (pre-content only)
+        <- OpenAI-compatible response <- audit log (SQLite) + metrics (Prometheus)
 ```
 
-When the backend is unreachable the dashboard falls back to sample data automatically (shorter
-outage banner). For portfolio previews, use forced demo mode (`cd dashboard && npm run demo:ui`) which shows
-*Sample data — deterministic gateway fixtures.*
+Provider adapters share one interface (OpenAI, Anthropic, Gemini, Ollama): adding a provider is an adapter plus a routing rule, not a rewrite at every call site.
 
----
+## Configuration
 
-## Audit (2026-10-30)
+| File | Controls |
+|---|---|
+| `config/routing.yaml` | model → provider chains, cost-optimised routes |
+| `config/policy.yaml` | content rules, model allow-lists, PII gates |
+| `config/budgets.yaml` | per-key limits, windows, hard stops |
+| `.env` | provider keys, storage mode, `STRICT_STORAGE`, ports |
 
-An engineering audit of this gateway across auth and access, secrets and config, request validation, error
-handling, AI failure modes and API-bill exposure. Three exploitable gaps were found and fixed with
-regression tests: a default admin credential nothing stopped outside test mode, request fields that were
-never validated while tool messages were dropped in silence, and budget reservations that priced the prompt
-but not the output. Five more are documented and left open, including that the fix is a clamp:
-a client declaring above the catalogued ceiling reserves only the ceiling.
+## Scope
 
-Three captures of the audit — the three findings, the dollar exposure, the probes — are in
-[`docs/images/portfolio/`](docs/images/portfolio/README.md), with the arithmetic behind every figure.
+A personal open-source build with no hosted deployment. The audit is an engineering review, not a security certification and not a penetration test; the five open findings are listed rather than implied fixed. Redis is optional — the portable path is in-memory and says so at `/health`.
 
-Read it as a page: **[fishraposo.github.io/llm-gateway-audit](https://fishraposo.github.io/llm-gateway-audit/)** (source in [docs/audit/index.html](docs/audit/index.html), regenerated by `scripts/render-audit-page.py`) — or go to the source of record,
-[docs/audit/REPORT.md](docs/audit/REPORT.md) with [eval-set.json](docs/audit/eval-set.json): twelve probes,
-each paired with its pre-fix behaviour and the behaviour expected after the fix.
+## Stack
 
-An audit is not a certification, and it excludes penetration testing.
-
-## 1. What This Is
-
-A lightweight LLM operations gateway for routing, cost control, fallback, and auditability. It sits between your applications and LLM providers (OpenAI, Anthropic, etc.), acting as an intelligent proxy that enforces policies, manages costs, and ensures reliability.
-
-## 2. What Problem It Solves
-
-LLM calls in production are **unmanaged costs** — no fallback when providers fail, no audit trail for compliance, no policy enforcement for safety, no cost visibility until the bill arrives. This gateway brings operational control to every LLM interaction:
-
-- **Cost control**: Per-user budgets, rate limits, cost-optimized routing
-- **Reliability**: Automatic fallback chains, circuit breakers, retry logic
-- **Auditability**: Full request/response logging, usage analytics
-- **Policy enforcement**: Content filtering, model restrictions, PII detection
-
-## 3. Why Naive AI Systems Fail Here
-
-Direct API calls from applications create several systemic problems:
-
-- **Vendor lock-in**: Switching providers means rewriting integration code everywhere
-- **No cost control**: A single runaway agent can rack up thousands in API costs
-- **No resilience**: Provider outages take down your entire AI pipeline
-- **No visibility**: You can't answer "how much did feature X cost last month?"
-- **No governance**: No way to enforce which models can be used for what purpose
-
-The gateway pattern solves all of these by centralizing LLM operations behind an OpenAI-compatible API.
-
-## 4. Architecture
-
-```mermaid
-graph TD
-    A[Application] -->|OpenAI-compatible request| G[Gateway Proxy]
-    G --> M1[Auth Middleware]
-    M1 --> M2[Policy Middleware]
-    M2 --> M3[Budget Middleware]
-    M3 --> M4[Cache Middleware]
-    M4 --> M5[Rate Limit Middleware]
-    M5 --> R[Router]
-    R -->|Route to provider| P1[OpenAI Provider]
-    R -->|Route to provider| P2[Anthropic Provider]
-    R -->|Route to provider| P3[Gemini Provider]
-    R -->|Route to provider| P4[Ollama Provider]
-    R -->|Or fallback| P1
-    P1 -->|On failure| F[Fallback Handler]
-    F --> P2
-    P2 -->|Response| G
-    G -->|OpenAI-compatible response| A
-    G --> L[Audit Log - SQLite]
-    G --> B[Budget Store - Redis]
-    G --> C[Cache Store - Redis]
-```
-
-## 5. Local Quickstart
-
-```bash
-# Clone and install
-git clone <repo-url> && cd llm-gateway
-npm install
-
-# Configure providers
-cp .env.example .env
-# Edit .env with your API keys
-
-# Configure routing and policies
-cp config/routing.example.yaml config/routing.yaml
-cp config/policy.example.yaml config/policy.yaml
-cp config/budgets.example.yaml config/budgets.yaml
-
-# Optional: start Redis via Docker for shared cache/rate-limit/budget state.
-# Skip this to run fully in-memory (default portable mode; STRICT_STORAGE=true
-# instead makes Redis/SQLite availability a readiness requirement).
-docker compose up redis -d
-
-# Start the gateway
-npm run dev
-```
-
-Send a request:
-
-```bash
-curl -X POST http://localhost:3000/v1/chat/completions \
-  -H "Authorization: Bearer your-gateway-key" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "gpt-4o-mini",
-    "messages": [{"role": "user", "content": "Hello!"}]
-  }'
-```
-
-## 6. Example Workflow
-
-1. Application sends an OpenAI-compatible request to the gateway
-2. **Auth** middleware validates the API key and resolves permissions
-3. **Policy** middleware checks content against filtering rules and model restrictions
-4. **Budget** middleware verifies the API key has remaining budget
-5. **Cache** middleware checks if an identical request was recently answered
-6. **Rate limit** middleware ensures the key hasn't exceeded request thresholds
-7. **Router** evaluates routing rules to select the best provider and model
-8. The chosen **provider adapter** translates and forwards the request
-9. If the provider fails, the **fallback handler** tries the next provider in the chain
-10. **Logging** middleware records the full request/response to the audit log
-11. The response is returned to the application in OpenAI-compatible format
-
-## 7. Key Design Decisions
-
-| Decision | Rationale |
-|----------|-----------|
-| **Proxy pattern** | Applications only need one endpoint; switching providers is a config change |
-| **Middleware chain** | Each concern (auth, caching, budget) is isolated, testable, and composable |
-| **Redis for hot data** | Caching and rate limiting need sub-millisecond latency; Redis delivers |
-| **SQLite for audit logs** | Append-heavy, query-light workload; SQLite avoids operational overhead |
-| **OpenAI-compatible API** | Zero migration cost — existing OpenAI SDKs work by changing the base URL |
-| **YAML configuration** | Routing rules and policies should be version-controlled alongside application code |
-
-## 8. Failure Handling
-
-- **Provider fallback**: If the primary provider returns an error, the fallback chain tries the next provider automatically. In streaming mode fallback is only allowed **before** any content has been emitted; once tokens have flowed the client gets an explicit partial-stream error instead of a disguised second completion.
-- **Circuit breaker**: After repeated failures, a provider is temporarily removed from rotation
-- **Timeout handling**: Configurable per-request timeouts prevent hanging connections
-- **Retry logic**: Transient errors (rate limits, 5xx) are retried with exponential backoff
-- **Client aborts**: disconnects propagate an `AbortSignal` into the provider stream so upstream work stops instead of running to completion.
-- **Storage modes**: `STRICT_STORAGE=true` fails readiness when Redis/SQLite are unavailable; the default portable mode degrades budgets/cache/rate-limit to in-memory with explicit labeling, and Redis reconnects after a bounded backoff window.
-
-## 9. Testing Strategy
-
-The backend suite has **246 vitest tests** across 29 files; the optional dashboard has **41**
-component/unit tests across 4 files plus **10 Playwright browser tests** (desktop + mobile,
-including an axe accessibility suite). Run `npx vitest run` at the repo root and
-`cd dashboard && npx vitest run` / `npx playwright test` for the UI.
-
-The backend suite covers routing, fallback, cache, budget, proxy, rate limiting, logging,
-pricing, stream semantics, storage durability, admin boundaries and cross-language parity.
-
-- **Unit tests**: each middleware and service tested in isolation with mocks.
-- **Integration tests**: full pipeline with the mock provider (no real API calls).
-- **Concurrency/durability tests**: atomic budget reservation under contention, idempotent
-  settle/release replay, SQLite persistence across restart, Redis outage/reconnect with a
-  fake client (no Docker needed), and account-identity isolation across budget/audit/cache/rate-limit keys.
-- **Stream-semantics tests**: pre-content-only fallback, single `[DONE]` terminator, explicit
-  partial-stream errors, and abort propagation into provider streams.
-- **Error path tests**: provider failures, budget exceeded, policy denied, rate limited.
-- **Golden-output tests**: pricing/cost values are pinned so refactors can't silently move them.
-- **Cross-language tests**: pin the frozen pricing lineage (archived `shared_core.pricing`
-  v1.3.0) plus the audit cost-record columns and Prometheus key names shared with the
-  Python `llm-cost-latency-monitor` (now consolidated into agenttrace).
-- **Dashboard tests** (`dashboard/`): pure data helpers, the `ErrorBoundary`, and the
-  console in demo / live / empty states.
-
-## 10. Deployment Notes
-
-Optional expansion — the gateway runs with only Node (in-memory storage) for
-local development and demos. Docker/Redis add shared state for multi-instance
-deployments.
-
-```bash
-# Build and run with Docker
-docker compose up -d
-
-# Scale horizontally behind a load balancer
-# Redis shared state allows multiple gateway instances
-
-# Environment-specific config
-# - Use .env for local development
-# - Use environment variables in production
-# - Mount config/ volume for routing and policy YAML
-```
-
-## 11. Roadmap
-
-- [x] Streaming support with SSE forwarding
-- [x] Admin dashboard with usage visualization
-- [x] Prometheus metrics endpoint (`/metrics`)
-- [x] Atomic budget lifecycle (reserve/settle/release) with idempotent request accounting
-- [x] Per-account identity across budgets, audit, cache, and rate limits
-- [ ] Multi-region deployment support
-- [ ] Webhook notifications for budget alerts
-- [ ] Request/replay debugging tool
-- [ ] Token counting and cost estimation before forwarding
-
-## 12. What This Project Demonstrates
-
-Middleware design, provider abstraction, cost management, reliability engineering, and API gateway patterns — the infrastructure layer that separates toy AI demos from production AI systems.
+TypeScript · Node · Express · Redis (optional) · SQLite · vitest · Playwright + axe · Prometheus
 
 ## Part of the stack
 
-[evalforge](https://github.com/FishRaposo/evalforge) · [aria-agent](https://github.com/FishRaposo/aria-agent) · [agenttrace](https://github.com/FishRaposo/agenttrace) · [WCP-Compliance-Agent-V5](https://github.com/FishRaposo/WCP-Compliance-Agent-V5)
+[evalforge](https://github.com/FishRaposo/evalforge) — regression testing for RAG and agents · [agenttrace](https://github.com/FishRaposo/agenttrace) — find the failing step · [aria-agent](https://github.com/FishRaposo/aria-agent) — approval-gated harness · [WCP-Compliance-Agent-V5](https://github.com/FishRaposo/WCP-Compliance-Agent-V5) — compliance decisions
+
+## License
+
+MIT © Vinícius Raposo · [More work](https://fishraposo.github.io)
