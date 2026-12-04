@@ -8,7 +8,7 @@
 
 A direct `client.chat.completions.create()` in your app means no spend ceiling, no fallback when a provider degrades, no record of what was sent, and no way to answer "what did this feature cost last month?". LLM Gateway is an OpenAI-compatible proxy that puts auth, policy, budgets, caching, rate limits, routing and audit in one place — provider choice becomes configuration, and cost becomes a number you set.
 
-[**Read the audit**](https://fishraposo.github.io/llm-gateway-audit/) — twelve probes, three exploitable gaps, the fixes and the tests that pin them · [Case study](docs/portfolio-case-study.md)
+[**Read the audit**](https://fishraposo.github.io/llm-gateway-audit/) — twelve probes, three exploitable gaps, the fixes and the tests that pin them · [Case study](https://fishraposo.github.io/projects/llm-gateway-case-study.html) · [Engineering record](docs/portfolio-case-study.md)
 
 ## Run it with no keys, no Redis, no Docker
 
